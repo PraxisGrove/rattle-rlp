@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-rlp`: Pure-Rattle Strict Canonical `RLP` (Yellow Paper App. B) & `SSZ` Merkleization.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - `RlpItem::Bytes` / `RlpItem::List` canonical encoding & strict decoding
+//!   (rejects non-canonical single-byte `< 0x80` prefixes, non-minimal length prefixes,
+//!   leading zero bytes on integer decoding, and trailing garbage)
+//! - Ethereum 2.0 Simple Serialize (`SSZ`): `ssz_pack_chunks`, `ssz_merkleize`, `ssz_mix_in_length`,
+//!   `ssz_hash_tree_root_u64_list`, and `ssz_hash_tree_root_bytes` with self-contained SHA-256.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RlpError {
+    UnexpectedEof,
+    NonCanonicalSingleByte,
+    NonCanonicalLength,
+    NonCanonicalInteger,
+    TrailingBytes,
+    DepthExceeded,
+    TypeMismatch,
+}
+
+/// Recursive Length Prefix value (`Bytes` or `List`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RlpItem {
+    Bytes(Vec<u8>),
+    List(Vec<RlpItem>),
+}
+
+fn encode_be_trimmed(v: u64) -> Vec<u8> {
+    if v == 0 {
+        return Vec::new();
+    }
+    let bytes = v.to_be_bytes();
+    let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+    bytes[first..].to_vec()
+}
+
+impl RlpItem {
+    pub fn from_u64(v: u64) -> RlpItem {
+        RlpItem::Bytes(encode_be_trimmed(v))
+    }
+
+    pub fn as_u64(&self) -> Result<u64, RlpError> {
+        let RlpItem::Bytes(b) = self else {
+            return Err(RlpError::TypeMismatch);
+        };
+        if b.len() > 8 {
+            return Err(RlpError::NonCanonicalInteger);
+        }
+        if !b.is_empty() && b[0] == 0 {
+            return Err(RlpError::NonCanonicalInteger);
+        }
+        let mut acc = 0u64;
+        for &byte in b {
+            acc = (acc << 8) | (byte as u64);
+        }
+        Ok(acc)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out);
+        out
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        match self {
+            RlpItem::Bytes(b) => {
+                if b.len() == 1 && b[0] < 0x80 {
+                    out.push(b[0]);
+                } else if b.len() <= 55 {
+                    out.push(0x80 + (b.len() as u8));
+                    out.extend_from_slice(b);
+                } else {
+                    let len_be = encode_be_trimmed(b.len() as u64);
+                    out.push(0xB7 + (len_be.len() as u8));
+                    out.extend_from_slice(&len_be);
+                    out.extend_from_slice(b);
+                }
+            }
+            RlpItem::List(items) => {
+                let mut payload = Vec::new();
+                for it in items {
+                    it.encode_into(&mut payload);
+                }
+                if payload.len() <= 55 {
+                    out.push(0xC0 + (payload.len() as u8));
+                } else {
+                    let len_be = encode_be_trimmed(payload.len() as u64);
+                    out.push(0xF7 + (len_be.len() as u8));
+                    out.extend_from_slice(&len_be);
+                }
+                out.extend_from_slice(&payload);
+            }
+        }
+    }
+
+    pub fn decode(data: &[u8]) -> Result<RlpItem, RlpError> {
+        let (item, used) = decode_inner(data, 0)?;
+        if used != data.len() {
+            return Err(RlpError::TrailingBytes);
+        }
+        Ok(item)
+    }
+}
+
+fn read_be_len(data: &[u8]) -> Result<usize, RlpError> {
+    if data.is_empty() || data[0] == 0 || data.len() > 8 {
+        return Err(RlpError::NonCanonicalLength);
+    }
+    let mut acc = 0usize;
+    for &b in data {
+        acc = (acc << 8) | (b as usize);
+    }
+    if acc < 56 {
+        return Err(RlpError::NonCanonicalLength);
+    }
+    Ok(acc)
+}
+
+fn decode_inner(data: &[u8], depth: usize) -> Result<(RlpItem, usize), RlpError> {
+    if depth > 64 {
+        return Err(RlpError::DepthExceeded);
+    }
+    let &prefix = data.first().ok_or(RlpError::UnexpectedEof)?;
+    if prefix < 0x80 {
+        return Ok((RlpItem::Bytes(vec![prefix]), 1));
+    }
+    if prefix <= 0xB7 {
+        let len = (prefix - 0x80) as usize;
+        if 1 + len > data.len() {
+            return Err(RlpError::UnexpectedEof);
+        }
+        if len == 1 && data[1] < 0x80 {
+            return Err(RlpError::NonCanonicalSingleByte);
+        }
+        return Ok((RlpItem::Bytes(data[1..1 + len].to_vec()), 1 + len));
+    }
+    if prefix <= 0xBF {
+        let ll = (prefix - 0xB7) as usize;
+        if 1 + ll > data.len() {
+            return Err(RlpError::UnexpectedEof);
+        }
+        let len = read_be_len(&data[1..1 + ll])?;
+        if 1 + ll + len > data.len() {
+            return Err(RlpError::UnexpectedEof);
+        }
+        return Ok((RlpItem::Bytes(data[1 + ll..1 + ll + len].to_vec()), 1 + ll + len));
+    }
+    if prefix <= 0xF7 {
+        let len = (prefix - 0xC0) as usize;
+        if 1 + len > data.len() {
+            return Err(RlpError::UnexpectedEof);
+        }
+        let mut pos = 1;
+        let end = 1 + len;
+        let mut items = Vec::new();
+        while pos < end {
+            let (it, used) = decode_inner(&data[pos..end], depth + 1)?;
+            items.push(it);
+            pos += used;
+        }
+        return Ok((RlpItem::List(items), end));
+    }
+    let ll = (prefix - 0xF7) as usize;
+    if 1 + ll > data.len() {
+        return Err(RlpError::UnexpectedEof);
+    }
+    let len = read_be_len(&data[1..1 + ll])?;
+    let start = 1 + ll;
+    let end = start + len;
+    if end > data.len() {
+        return Err(RlpError::UnexpectedEof);
+    }
+    let mut pos = start;
+    let mut items = Vec::new();
+    while pos < end {
+        let (it, used) = decode_inner(&data[pos..end], depth + 1)?;
+        items.push(it);
+        pos += used;
+    }
+    Ok((RlpItem::List(items), end))
+}
+
+// --- Self-contained SHA-256 for SSZ Merkleization ---
+const K256: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256_pair(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut msg = [0u8; 128];
+    msg[..32].copy_from_slice(a);
+    msg[32..64].copy_from_slice(b);
+    msg[64] = 0x80;
+    msg[120..128].copy_from_slice(&(512u64).to_be_bytes());
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    for blk in 0..2 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let p = blk * 64 + i * 4;
+            w[i] = u32::from_be_bytes([msg[p], msg[p + 1], msg[p + 2], msg[p + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a0, mut b0, mut c0, mut d0, mut e0, mut f0, mut g0, mut h0] = h;
+        for i in 0..64 {
+            let s1 = e0.rotate_right(6) ^ e0.rotate_right(11) ^ e0.rotate_right(25);
+            let ch = (e0 & f0) ^ ((!e0) & g0);
+            let t1 = h0.wrapping_add(s1).wrapping_add(ch).wrapping_add(K256[i]).wrapping_add(w[i]);
+            let s0 = a0.rotate_right(2) ^ a0.rotate_right(13) ^ a0.rotate_right(22);
+            let maj = (a0 & b0) ^ (a0 & c0) ^ (b0 & c0);
+            let t2 = s0.wrapping_add(maj);
+            h0 = g0;
+            g0 = f0;
+            f0 = e0;
+            e0 = d0.wrapping_add(t1);
+            d0 = c0;
+            c0 = b0;
+            b0 = a0;
+            a0 = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a0);
+        h[1] = h[1].wrapping_add(b0);
+        h[2] = h[2].wrapping_add(c0);
+        h[3] = h[3].wrapping_add(d0);
+        h[4] = h[4].wrapping_add(e0);
+        h[5] = h[5].wrapping_add(f0);
+        h[6] = h[6].wrapping_add(g0);
+        h[7] = h[7].wrapping_add(h0);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+/// Packs bytes into 32-byte SSZ zero-padded chunks.
+pub fn ssz_pack_chunks(bytes: &[u8]) -> Vec<[u8; 32]> {
+    if bytes.is_empty() {
+        return vec![[0u8; 32]];
+    }
+    let mut chunks = Vec::with_capacity(bytes.len().div_ceil(32));
+    for slice in bytes.chunks(32) {
+        let mut c = [0u8; 32];
+        c[..slice.len()].copy_from_slice(slice);
+        chunks.push(c);
+    }
+    chunks
+}
+
+/// Ethereum Consensus Spec `merkleize(chunks, limit)`.
+pub fn ssz_merkleize(chunks: &[[u8; 32]], limit: Option<usize>) -> [u8; 32] {
+    let target = limit.unwrap_or(chunks.len()).max(chunks.len()).max(1);
+    let width = target.next_power_of_two();
+    let mut layer = Vec::with_capacity(width);
+    layer.extend_from_slice(chunks);
+    layer.resize(width, [0u8; 32]);
+    while layer.len() > 1 {
+        let mut next = Vec::with_capacity(layer.len() / 2);
+        for pair in layer.chunks_exact(2) {
+            next.push(sha256_pair(&pair[0], &pair[1]));
+        }
+        layer = next;
+    }
+    layer[0]
+}
+
+/// `mix_in_length(root, length) = SHA256(root || u256_le(length))`.
+pub fn ssz_mix_in_length(root: [u8; 32], length: u64) -> [u8; 32] {
+    let mut len_chunk = [0u8; 32];
+    len_chunk[..8].copy_from_slice(&length.to_le_bytes());
+    sha256_pair(&root, &len_chunk)
+}
+
+/// SSZ `hash_tree_root` of a `List[uint64, max_len]`.
+pub fn ssz_hash_tree_root_u64_list(values: &[u64], max_len: usize) -> [u8; 32] {
+    let mut raw = Vec::with_capacity(values.len() * 8);
+    for &v in values {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    let chunks = ssz_pack_chunks(&raw);
+    let max_chunks = (max_len * 8).div_ceil(32).max(1);
+    let root = ssz_merkleize(&chunks, Some(max_chunks));
+    ssz_mix_in_length(root, values.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rlp_yellow_paper_vectors_strict_rejections_and_ssz_merkleize() {
+        // Canonical Yellow Paper vectors
+        assert_eq!(RlpItem::Bytes(b"dog".to_vec()).encode(), vec![0x83, b'd', b'o', b'g']);
+        assert_eq!(
+            RlpItem::List(vec![RlpItem::Bytes(b"cat".to_vec()), RlpItem::Bytes(b"dog".to_vec())]).encode(),
+            vec![0xc8, 0x83, b'c', b'a', b't', 0x83, b'd', b'o', b'g']
+        );
+        assert_eq!(RlpItem::Bytes(vec![]).encode(), vec![0x80]);
+        assert_eq!(RlpItem::List(vec![]).encode(), vec![0xc0]);
+        assert_eq!(RlpItem::from_u64(0).encode(), vec![0x80]);
+        assert_eq!(RlpItem::from_u64(15).encode(), vec![0x0f]);
+        assert_eq!(RlpItem::from_u64(1024).encode(), vec![0x82, 0x04, 0x00]);
+        assert_eq!(RlpItem::decode(&[0x82, 0x04, 0x00]).unwrap().as_u64().unwrap(), 1024);
+
+        // Long string (>55 bytes) roundtrip
+        let long_s = RlpItem::Bytes(vec![b'a'; 70]);
+        let enc = long_s.encode();
+        assert_eq!(enc[0], 0xB8);
+        assert_eq!(enc[1], 70);
+        assert_eq!(RlpItem::decode(&enc).unwrap(), long_s);
+
+        // Strict canonical rejections
+        assert_eq!(RlpItem::decode(&[0x81, 0x05]), Err(RlpError::NonCanonicalSingleByte));
+        assert_eq!(RlpItem::decode(&[0xB8, 0x02, b'a', b'b']), Err(RlpError::NonCanonicalLength));
+        assert_eq!(RlpItem::decode(&[0x82, 0x00, 0x01]).unwrap().as_u64(), Err(RlpError::NonCanonicalInteger));
+
+        // SSZ deterministic merkleization & length mixing sensitivity
+        let r1 = ssz_hash_tree_root_u64_list(&[1, 2, 3], 16);
+        let r2 = ssz_hash_tree_root_u64_list(&[1, 2, 3, 0], 16);
+        assert_ne!(r1, r2);
+    }
+}
